@@ -32,7 +32,29 @@ OPENWEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
 WEATHER_SERVER_PATH = BASE_DIR / "custom_weather_mcp_server.py"
-UVX_COMMAND = shutil.which("uvx") or "uvx"
+
+# llama-3.3-70b-versatile was retired by Groq, so default to a supported model
+# and let it be changed without editing code.
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+
+
+def _find_uvx() -> str | None:
+    """Find uvx on PATH or next to the running Python (inside the venv)."""
+
+    found = shutil.which("uvx")
+    if found:
+        return found
+
+    scripts_dir = Path(sys.executable).parent
+    for name in ("uvx", "uvx.exe"):
+        candidate = scripts_dir / name
+        if candidate.is_file():
+            return str(candidate)
+
+    return None
+
+
+UVX_COMMAND = _find_uvx() or "uvx"
 
 
 def _require_env(name: str, value: str | None) -> str:
@@ -41,7 +63,8 @@ def _require_env(name: str, value: str | None) -> str:
     if not value:
         raise RuntimeError(
             f"{name} is missing. "
-            f"Add {name}=your_key to the project .env file."
+            f"Add {name}=your_key to the project .env file "
+            f"(or to the host's environment variables when deployed)."
         )
 
     return value
@@ -65,10 +88,21 @@ def _subprocess_env(**updates: str | None) -> dict[str, str]:
 # LLM
 # =========================================================
 
-llm = ChatGroq(
-    model="llama-3.3-70b-versatile",
-    api_key=_require_env("GROQ_API_KEY", GROQ_API_KEY),
-)
+_llm: ChatGroq | None = None
+
+
+def get_llm() -> ChatGroq:
+    """Create the Groq client on first use so the server can start without keys."""
+
+    global _llm
+
+    if _llm is None:
+        _llm = ChatGroq(
+            model=GROQ_MODEL,
+            api_key=_require_env("GROQ_API_KEY", GROQ_API_KEY),
+        )
+
+    return _llm
 
 
 # =========================================================
@@ -99,7 +133,7 @@ client = MultiServerMCPClient(
         "weather": {
             "transport": "stdio",
 
-            # Uses the Python executable from the active Conda environment.
+            # Uses the Python executable of the running app (the venv).
             "command": sys.executable,
 
             # Uses the weather server inside the current project folder.
@@ -138,11 +172,10 @@ async def _get_server_tool(
             AVIATION_STACK_API_KEY,
         )
 
-        if shutil.which("uvx") is None:
+        if _find_uvx() is None:
             raise RuntimeError(
-                "uvx was not found. Install uv, reopen the terminal, "
-                "activate the travel environment, and run "
-                "`uvx --version`."
+                "uvx was not found. Run `pip install -r requirements.txt` "
+                "(it installs uv), then check with `uvx --version`."
             )
 
     elif server_name == "weather":
@@ -308,7 +341,7 @@ Return only the destination name.
 Do not add any explanation.
 """
 
-    response = llm.invoke(prompt)
+    response = get_llm().invoke(prompt)
 
     destination = str(
         response.content

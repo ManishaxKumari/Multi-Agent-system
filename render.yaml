@@ -1,0 +1,29 @@
+# Render Blueprint: https://render.com/docs/blueprint-spec
+# Creates one free web service. Keys marked `sync: false` are asked for
+# in the Render dashboard when you create the Blueprint; they are never stored in git.
+services:
+  - type: web
+    name: tripmate-ai
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.4
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-120b
+      - key: GROQ_API_KEY
+        sync: false
+      - key: TAVILY_API_KEY
+        sync: false
+      - key: AVIATION_STACK_API_KEY
+        sync: false
+      - key: OPENWEATHER_API_KEY
+        sync: false
+      # Optional. Leave empty to keep drafts in memory (lost when the free
+      # instance sleeps or restarts), or paste a PostgreSQL URL (Neon, Render, ...).
+      - key: DATABASE_URL
+        sync: false

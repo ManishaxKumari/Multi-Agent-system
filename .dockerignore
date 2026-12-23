@@ -1,7 +1,18 @@
-# Environments
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Environments and caches
 .venv
 env/
 venv/
 ENV/
 env.bak/
 venv.bak/
+__pycache__/
+*.py[cod]
+
+# Not needed in the image
+.git
+demo.excalidraw

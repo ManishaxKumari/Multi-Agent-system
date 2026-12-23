@@ -1,20 +1,24 @@
+import os
 from pathlib import Path
 import traceback
 
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
-from backend import run_travel_agent, resume_travel_agent
+from backend import (
+    CHECKPOINTER_KIND,
+    get_travel_state,
+    resume_travel_agent,
+    run_travel_agent,
+)
 
-# This is kept from the original project to allow the existing synchronous
-# agent functions to call async MCP helpers inside FastAPI.
-import nest_asyncio
-
-nest_asyncio.apply()
+# The agent endpoints below are plain `def` functions, so FastAPI runs them in a
+# worker thread. That keeps the server responsive during long agent runs and
+# lets the agents use asyncio.run() for MCP calls without nest_asyncio.
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -37,14 +41,14 @@ templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
 
 class TravelRequest(BaseModel):
-    message: str
+    message: str = Field(max_length=4000)
     thread_id: str | None = None
 
 
 class ApprovalRequest(BaseModel):
     thread_id: str = Field(min_length=1)
     approved: bool
-    feedback: str = ""
+    feedback: str = Field(default="", max_length=4000)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -57,7 +61,7 @@ async def home(request: Request):
 
 
 @app.post("/api/travel")
-async def travel_planner(request_data: TravelRequest):
+def travel_planner(request_data: TravelRequest):
     try:
         user_message = request_data.message.strip()
 
@@ -95,8 +99,30 @@ async def travel_planner(request_data: TravelRequest):
         )
 
 
+@app.get("/api/travel/{thread_id}")
+def travel_state(thread_id: str):
+    try:
+        result = get_travel_state(thread_id)
+    except Exception as exc:
+        print("STATE ERROR:", exc)
+        traceback.print_exc()
+        return JSONResponse(
+            status_code=500,
+            content={"success": False, "error": str(exc)},
+        )
+
+    if result is None:
+        # 200 rather than 404: an unknown thread is normal after a restart and
+        # should not show up as an error in the browser console.
+        return JSONResponse(
+            content={"success": False, "found": False, "error": "Thread not found."},
+        )
+
+    return JSONResponse(content={"success": True, **result})
+
+
 @app.post("/api/travel/approve")
-async def approve_travel_plan(request_data: ApprovalRequest):
+def approve_travel_plan(request_data: ApprovalRequest):
     try:
         if not request_data.approved and not request_data.feedback.strip():
             return JSONResponse(
@@ -120,6 +146,12 @@ async def approve_travel_plan(request_data: ApprovalRequest):
             }
         )
 
+    except ValueError as exc:
+        return JSONResponse(
+            status_code=400,
+            content={"success": False, "error": str(exc)},
+        )
+
     except Exception as exc:
         print("APPROVAL ERROR:", exc)
         traceback.print_exc()
@@ -138,6 +170,17 @@ async def health_check():
     return {
         "status": "ok",
         "message": "TripMate AI API is running",
+        "checkpointer": CHECKPOINTER_KIND,
+        "configured": {
+            name: bool(os.getenv(name))
+            for name in (
+                "GROQ_API_KEY",
+                "TAVILY_API_KEY",
+                "AVIATION_STACK_API_KEY",
+                "OPENWEATHER_API_KEY",
+                "DATABASE_URL",
+            )
+        },
         "features": [
             "supervisor_agent",
             "input_guardrail",
@@ -146,15 +189,15 @@ async def health_check():
     }
 
 
-@app.get("/favicon.ico")
+@app.get("/favicon.ico", include_in_schema=False)
 async def favicon():
-    return JSONResponse(content={})
+    return Response(status_code=204)
 
 
 if __name__ == "__main__":
     uvicorn.run(
         "app:app",
-        host="127.0.0.1",
-        port=8000,
+        host=os.getenv("HOST", "127.0.0.1"),
+        port=int(os.getenv("PORT", "8000")),
         reload=True,
     )

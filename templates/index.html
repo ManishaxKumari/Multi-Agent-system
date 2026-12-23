@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TripMate AI</title>
+  <meta name="description" content="TripMate AI: a multi-agent travel planner that drafts an itinerary and waits for your approval.">
+  <meta name="theme-color" content="#07111f">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>✈️</text></svg>">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <a class="skip-link" href="#userInput">Skip to trip request</a>
+  <div class="page-bg" aria-hidden="true">
+    <div class="gradient-circle circle-1"></div>
+    <div class="gradient-circle circle-2"></div>
+    <div class="gradient-circle circle-3"></div>
+  </div>
+
+  <main class="app-container">
+    <section class="hero-section">
+      <div class="badge">
+        <span aria-hidden="true">✈️</span> TripMate AI — LangGraph, MCP, Supervisor, Guardrails &amp; HITL
+      </div>
+      <h1>Plan Your Perfect Trip with AI</h1>
+      <p>
+        Search flights, discover hotels, check weather, assess your budget,
+        and review the AI-generated draft before the final itinerary is created.
+      </p>
+    </section>
+
+    <section class="planner-card">
+      <div class="card-header">
+        <div>
+          <h2 id="plannerTitle">Where do you want to go?</h2>
+          <p>
+            Example: Plan a complete 7 days Japan trip from Bangladesh under 2 lakhs.
+          </p>
+        </div>
+        <div id="statusPill" class="status-pill checking" role="status">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="statusText">Checking…</span>
+        </div>
+      </div>
+
+      <div class="input-area">
+        <label for="userInput" class="visually-hidden">Your travel request</label>
+        <textarea
+          id="userInput"
+          maxlength="4000"
+          aria-describedby="inputHint"
+          placeholder="Plan a complete 7 days Japan trip including flights, hotels and sightseeing under 2 lakhs..."
+        ></textarea>
+        <button id="sendBtn" type="button" onclick="sendMessage()">
+          <span id="btnText">Generate Draft</span>
+          <span id="btnLoader" class="loader hidden" aria-hidden="true"></span>
+          <span id="btnLoadingText" class="visually-hidden"></span>
+        </button>
+      </div>
+      <p id="inputHint" class="input-hint">Press Ctrl + Enter to generate. Planning can take up to a minute.</p>
+      <p id="progressText" class="progress-text hidden" role="status" aria-live="polite"></p>
+
+      <div class="quick-prompts" role="group" aria-label="Example trips">
+        <button type="button" onclick="setPrompt('Plan a complete 7 days Japan trip from Bangladesh including flights, hotels and sightseeing under 2 lakhs.')">
+          Japan Trip
+        </button>
+        <button type="button" onclick="setPrompt('Plan a 5 days Dubai trip from Dhaka with flights, hotels and sightseeing.')">
+          Dubai Trip
+        </button>
+        <button type="button" onclick="setPrompt('Plan a 7 days Thailand trip from Bangladesh with budget hotels and sightseeing.')">
+          Thailand Trip
+        </button>
+        <button type="button" onclick="setPrompt('Give me all country flight info.')">
+          Global Flights
+        </button>
+      </div>
+    </section>
+
+    <section id="workflowSection" class="workflow-section hidden" aria-labelledby="workflowTitle">
+      <div class="workflow-header">
+        <div>
+          <span class="eyebrow">Supervisor Agent</span>
+          <h2 id="workflowTitle">Execution Plan</h2>
+        </div>
+        <span id="guardrailBadge" class="guardrail-badge">Guardrail passed</span>
+      </div>
+      <p id="supervisorReasoning" class="supervisor-reasoning"></p>
+      <div id="agentChips" class="agent-chips"></div>
+    </section>
+
+    <section id="resultSection" class="result-section hidden" aria-labelledby="resultTitle" tabindex="-1">
+      <div class="result-header">
+        <div>
+          <h2 id="resultTitle">Your AI Travel Plan</h2>
+          <p id="threadInfo">Thread ID: -</p>
+        </div>
+        <div class="result-actions">
+          <button type="button" class="copy-btn" onclick="copyResult()">Copy</button>
+          <button type="button" class="download-btn" onclick="downloadPDF()">Download PDF</button>
+        </div>
+      </div>
+
+      <div id="pdfContent" class="pdf-content">
+        <h1 class="pdf-title">AI Travel Plan</h1>
+        <div id="resultBox" class="result-box"></div>
+      </div>
+    </section>
+
+    <section id="approvalSection" class="approval-section hidden" aria-labelledby="approvalTitle">
+      <div class="approval-icon" aria-hidden="true">👤</div>
+      <div class="approval-content">
+        <span class="eyebrow">Human-in-the-Loop</span>
+        <h2 id="approvalTitle">Review the draft itinerary</h2>
+        <p id="approvalRequest">
+          Approve the draft or provide feedback before the final plan is generated.
+        </p>
+
+        <label for="approvalFeedback" class="visually-hidden">Revision feedback</label>
+        <textarea
+          id="approvalFeedback"
+          class="feedback-input"
+          maxlength="4000"
+          placeholder="Add revision feedback, for example: reduce the hotel cost and add one free day..."
+        ></textarea>
+
+        <div class="approval-actions">
+          <button id="approveBtn" type="button" class="approve-btn" onclick="submitApproval(true)">
+            Approve &amp; Generate Final
+          </button>
+          <button id="reviseBtn" type="button" class="revise-btn" onclick="submitApproval(false)">
+            Revise Using Feedback
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <div id="errorBox" class="error-box hidden" role="alert"></div>
+  </main>
+
+  <footer>
+    Built with FastAPI, LangGraph, Groq, PostgreSQL, Tavily, AviationStack and MCP
+  </footer>
+
+  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+  <script src="/static/script.js"></script>
+</body>
+</html>

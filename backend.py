@@ -1,8 +1,10 @@
 import os
+from pathlib import Path
+
 import certifi
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent / ".env")
 os.environ["SSL_CERT_FILE"] = certifi.where()
 os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
 
@@ -11,9 +13,10 @@ import operator
 import uuid
 import asyncio
 import json
-import psycopg
 from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 from langgraph.graph import StateGraph, START, END
+from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.types import Command, interrupt
 from langchain_core.messages import (
@@ -22,10 +25,8 @@ from langchain_core.messages import (
     AIMessage,
     SystemMessage,
 )
-from langchain_groq import ChatGroq
-
-
 from mcp_client import (
+    get_llm,
     tavily_mcp_search,
     aviation_mcp_call,
     extract_destination,
@@ -34,14 +35,11 @@ from mcp_client import (
 )
 
 
-def get_database_url():
-    database_url = os.getenv("DATABASE_URL")
+def get_database_url() -> str | None:
+    database_url = os.getenv("DATABASE_URL", "").strip()
 
     if not database_url:
-        raise ValueError(
-            "DATABASE_URL is missing. "
-            "Please add your Render PostgreSQL External Database URL to .env"
-        )
+        return None
 
     if "sslmode=" not in database_url:
         separator = "&" if "?" in database_url else "?"
@@ -50,18 +48,8 @@ def get_database_url():
     return database_url
 
 
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-
-if not GROQ_API_KEY:
-    raise ValueError("GROQ_API_KEY is missing. Please add it to your .env file.")
-
-# =========================
-# LLM - original model kept
-# =========================
-llm = ChatGroq(
-    model="llama-3.3-70b-versatile",
-    api_key=GROQ_API_KEY,
-)
+# The Groq client is created on first use (see mcp_client.get_llm), so the
+# web server can start and show a clear error if GROQ_API_KEY is missing.
 
 # =========================
 # State - original fields kept, new control fields added
@@ -114,7 +102,7 @@ AGENT_ORDER = [
 
 
 def _llm_text(system_prompt: str, user_prompt: str) -> str:
-    response = llm.invoke(
+    response = get_llm().invoke(
         [
             SystemMessage(content=system_prompt),
             HumanMessage(content=user_prompt),
@@ -336,20 +324,22 @@ def flight_agent(state: TravelState):
             airline_data=str(airlines)[:3000],
         )
 
-        response = llm.invoke(
+        response = get_llm().invoke(
             [
                 SystemMessage(content="You are an expert travel flight planner."),
                 HumanMessage(content=prompt),
             ]
         )
         flight_data = response.content
+        llm_calls = state.get("llm_calls", 0) + 1
     except Exception as exc:
         flight_data = f"Flight information unavailable: {exc}"
+        llm_calls = state.get("llm_calls", 0)
 
     return {
         "flight_results": flight_data,
         "messages": [AIMessage(content="Flight recommendations generated")],
-        "llm_calls": state.get("llm_calls", 0) + 1,
+        "llm_calls": llm_calls,
     }
 
 
@@ -388,9 +378,6 @@ def hotel_agent(state: TravelState):
                 content="Hotel information processed."
             )
         ],
-        "llm_calls": (
-            state.get("llm_calls", 0) + 1
-        ),
     }
 
 
@@ -398,11 +385,15 @@ def hotel_agent(state: TravelState):
 # Weather Agent - original behavior kept
 # =========================
 def weather_agent(state: TravelState):
-    city = extract_destination(
-        state["user_query"]
-    )
+    llm_calls = state.get("llm_calls", 0)
+    constraints = state.get("trip_constraints") or {}
+    city = str(constraints.get("destination") or "").strip()
 
     try:
+        if not city:
+            city = extract_destination(state["user_query"])
+            llm_calls += 1
+
         weather_data = asyncio.run(
             weather_mcp_search(city)
         )
@@ -427,7 +418,7 @@ Forecast:
         )
 
         weather_results = (
-            f"Live weather information for {city} "
+            f"Live weather information for {city or 'the destination'} "
             "is temporarily unavailable. Give general "
             "seasonal guidance and advise the traveler "
             "to verify the forecast before departure."
@@ -440,6 +431,7 @@ Forecast:
                 content="Weather information processed."
             )
         ],
+        "llm_calls": llm_calls,
     }
 
 
@@ -474,7 +466,7 @@ Return:
 If exact live prices are unavailable, clearly label estimates as approximate.
 """
 
-    response = llm.invoke(
+    response = get_llm().invoke(
         [
             SystemMessage(content="You are a practical travel budget analyst."),
             HumanMessage(content=prompt),
@@ -517,7 +509,7 @@ Make the itinerary practical, budget-aware, and easy to follow.
 Create a clear draft that is ready for human review.
 """
 
-    response = llm.invoke(
+    response = get_llm().invoke(
         [
             SystemMessage(content="You are an expert travel planner."),
             HumanMessage(content=prompt),
@@ -624,7 +616,7 @@ Important:
 - Incorporate the human feedback when revision was requested.
 """
 
-    response = llm.invoke(
+    response = get_llm().invoke(
         [
             SystemMessage(
                 content="You are a professional AI travel booking assistant."
@@ -717,16 +709,46 @@ graph.add_edge("final_agent", END)
 graph.add_edge("guardrail_blocked", END)
 
 # =========================
-# PostgreSQL Checkpointer - original persistence kept
+# Checkpointer: PostgreSQL when DATABASE_URL works, otherwise in-memory
 # =========================
-DATABASE_URL = get_database_url()
-_conn = psycopg.connect(
-    DATABASE_URL,
-    autocommit=True,
-    row_factory=dict_row,
-)
-checkpointer = PostgresSaver(_conn)
-checkpointer.setup()
+def _build_checkpointer():
+    database_url = get_database_url()
+
+    if not database_url:
+        print(
+            "WARNING: DATABASE_URL is not set. Using in-memory checkpoints; "
+            "drafts waiting for approval are lost when the server restarts.",
+            flush=True,
+        )
+        return MemorySaver(), "memory"
+
+    try:
+        # A pool reconnects dropped connections (hosted databases close idle ones).
+        pool = ConnectionPool(
+            conninfo=database_url,
+            min_size=1,
+            max_size=5,
+            open=True,
+            timeout=15,
+            kwargs={
+                "autocommit": True,
+                "prepare_threshold": 0,
+                "row_factory": dict_row,
+            },
+        )
+        saver = PostgresSaver(pool)
+        saver.setup()
+        return saver, "postgres"
+    except Exception as exc:
+        print(
+            f"WARNING: Could not connect to PostgreSQL ({type(exc).__name__}: "
+            f"{exc}). Falling back to in-memory checkpoints.",
+            flush=True,
+        )
+        return MemorySaver(), "memory"
+
+
+checkpointer, CHECKPOINTER_KIND = _build_checkpointer()
 
 travel_graph = graph.compile(checkpointer=checkpointer)
 
@@ -820,6 +842,26 @@ def run_travel_agent(user_input: str, thread_id: str | None = None):
     return _serialize_result(result, thread_id)
 
 
+def get_travel_state(thread_id: str) -> dict[str, Any] | None:
+    """Return the saved state of a thread, so the UI can restore a pending draft."""
+    config = {"configurable": {"thread_id": thread_id}}
+    snapshot = travel_graph.get_state(config)
+
+    if not snapshot or not snapshot.values:
+        return None
+
+    values = dict(snapshot.values)
+    interrupts = [
+        item
+        for task in (snapshot.tasks or [])
+        for item in (getattr(task, "interrupts", None) or [])
+    ]
+    if interrupts:
+        values["__interrupt__"] = interrupts
+
+    return _serialize_result(values, thread_id)
+
+
 def resume_travel_agent(
     thread_id: str,
     approved: bool,
@@ -830,6 +872,15 @@ def resume_travel_agent(
         raise ValueError("thread_id is required to resume a travel plan.")
 
     config = {"configurable": {"thread_id": thread_id}}
+
+    snapshot = travel_graph.get_state(config)
+    if not snapshot or "human_approval" not in (snapshot.next or ()):
+        raise ValueError(
+            "This draft is no longer waiting for approval. "
+            "It may have been finalised already, or the server restarted. "
+            "Please generate a new draft."
+        )
+
     result = travel_graph.invoke(
         Command(
             resume={

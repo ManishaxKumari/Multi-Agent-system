@@ -22,6 +22,7 @@
 - [Design decisions](#design-decisions)
 - [Failure handling](#failure-handling)
 - [Getting started](#getting-started)
+- [Deploy to Render (free)](#deploy-to-render-free)
 - [API reference](#api-reference)
 - [Project structure](#project-structure)
 - [Known limitations](#known-limitations)
@@ -218,7 +219,7 @@ Agents never call each other. Each one reads from and writes to a shared `Travel
 
 `messages` uses an append reducer, so it grows across runs in a thread. Every other field is overwritten, and all of them are reset when a new request starts.
 
-`PostgresSaver` creates its own tables on startup, so no migration is needed. The browser keeps the `thread_id` in `localStorage`.
+`PostgresSaver` creates its own tables on startup, so no migration is needed. Without `DATABASE_URL`, an in-memory checkpointer is used. The browser keeps the `thread_id` in `localStorage` and, after a refresh, restores a draft that is still waiting for review.
 
 > This is workflow state, not long-term memory. Past conversations are stored, but no agent reads `messages` when planning a new trip.
 
@@ -269,97 +270,105 @@ Agents never call each other. Each one reads from and writes to a shared `Travel
 | OpenWeather fails | Later agents are told to give seasonal guidance |
 | Destination extraction, budget, itinerary or final LLM call fails | API returns `500` with an error message |
 | Empty message, or rejection without feedback | API returns `400` |
-| `GROQ_API_KEY` or `DATABASE_URL` is missing | App stops at startup with a clear message |
+| `GROQ_API_KEY` is missing | The server still starts; the status pill shows "Missing API key" and requests return a clear error |
+| `DATABASE_URL` is missing or unreachable | Drafts are kept in memory instead (lost on restart), with a warning in the log |
+| Approving a draft that was already finalised or lost on restart | API returns `400` and asks for a new draft |
 
 ## Getting started
 
 ### 1. Prerequisites
 
-- Python 3.11 or newer
-- PostgreSQL, local or hosted
-- [`uv`](https://docs.astral.sh/uv/getting-started/installation/), which provides `uvx` for the AviationStack server
-- API keys: [Groq](https://console.groq.com/keys), [Tavily](https://app.tavily.com), [AviationStack](https://aviationstack.com), [OpenWeather](https://openweathermap.org/api)
+- Python 3.11 or newer (3.12 recommended)
+- API keys: [Groq](https://console.groq.com/keys) (required), plus optionally [Tavily](https://app.tavily.com), [AviationStack](https://aviationstack.com) and [OpenWeather](https://openweathermap.org/api). Without a tool key, that agent falls back to general advice.
+- PostgreSQL is optional. Without it, drafts are kept in memory.
 
-### 2. Clone and install
+`uv` (which provides `uvx` for the AviationStack server) is installed from `requirements.txt`, so you do not need to install it separately.
 
-```bash
-git clone https://github.com/ManishaxKumari/Multi-Agent-system.git
+### 2. Install (Windows PowerShell)
+
+```powershell
 cd Multi-Agent-system
-python -m venv .venv
-```
-
-Activate the environment:
-
-```bash
-source .venv/bin/activate        # macOS / Linux
-.venv\Scripts\Activate.ps1       # Windows PowerShell
-```
-
-```bash
+python -m venv venv
+.\venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 ```
 
-### 3. Put the frontend files in place
+If PowerShell refuses to run `Activate.ps1`, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once and try again.
 
-`app.py` reads the UI from `templates/` and `static/`. If these files are still in the project root, move them, or the app will not start:
+On macOS / Linux use `source venv/bin/activate` instead.
 
-```bash
-mkdir templates static
-mv index.html templates/
-mv script.js static/
-mv style.css static/
+### 3. Create `.env`
+
+```powershell
+Copy-Item .env.example .env
+notepad .env
 ```
 
-### 4. Set a supported Groq model
-
-The code uses `llama-3.3-70b-versatile`, which [Groq shut down on 16 August 2026](https://console.groq.com/docs/deprecations) for free and developer accounts. Change the model in **both** `backend.py` and `mcp_client.py`:
-
-```python
-model="openai/gpt-oss-120b",
-```
-
-### 5. Create `.env`
+Fill in your keys:
 
 ```env
 GROQ_API_KEY=your_key
 TAVILY_API_KEY=your_key
 AVIATION_STACK_API_KEY=your_key
 OPENWEATHER_API_KEY=your_key
-DATABASE_URL=postgresql://user:password@host:5432/dbname
+DATABASE_URL=
 ```
 
-`sslmode=require` is added automatically. For a local database without SSL, end the URL with `?sslmode=disable`. Never commit this file.
+- `GROQ_MODEL` defaults to `openai/gpt-oss-120b` (Groq retired `llama-3.3-70b-versatile`). Set it to change the model.
+- `DATABASE_URL` is optional. `sslmode=require` is added automatically; for a local database without SSL, end the URL with `?sslmode=disable`.
+- `.env` is in `.gitignore`. Never commit it.
 
-### 6. Run
+### 4. Run
 
-```bash
+```powershell
 uvicorn app:app --reload --port 8000
 ```
 
-Open <http://127.0.0.1:8000>. API docs are at <http://127.0.0.1:8000/docs>.
+Open <http://127.0.0.1:8000>. API docs are at <http://127.0.0.1:8000/docs>, and <http://127.0.0.1:8000/health> shows which keys the server can see (true/false only, never the values).
 
 You do not need to start the MCP servers yourself. The app launches the local ones when needed. To test all three connections:
 
-```bash
+```powershell
 python -c "import asyncio, mcp_client; asyncio.run(mcp_client.get_all_tools())"
 ```
 
 ### Docker
-
-The image does not include `uvx`, so add this line to the `Dockerfile` before `COPY . .`:
-
-```dockerfile
-RUN pip install --no-cache-dir uv
-```
-
-Also add `.env` to `.dockerignore` so your keys are not copied into the image. Then:
 
 ```bash
 docker build -t tripmate-ai .
 docker run --env-file .env -p 8000:8000 tripmate-ai
 ```
 
-Inside a container, `localhost` is the container itself, so `DATABASE_URL` must use a host the container can reach.
+`.env` is excluded from the image by `.dockerignore`; `--env-file` passes the keys at run time. Inside a container, `localhost` is the container itself, so `DATABASE_URL` must use a host the container can reach.
+
+## Deploy to Render (free)
+
+The repository includes a `render.yaml` Blueprint that creates one free Python web service. You need a GitHub account and a free [Render](https://render.com) account.
+
+1. **Put the code on GitHub.** Create an empty repository on GitHub (no README, no .gitignore), then in PowerShell, from this folder:
+
+   ```powershell
+   git add -A
+   git commit -m "Prepare TripMate AI for Render"
+   git remote set-url origin https://github.com/<your-username>/<your-repo>.git
+   git push -u origin main
+   ```
+
+   Check that `.env` is **not** listed on GitHub after pushing.
+
+2. **Create the service.** In the Render dashboard choose **New → Blueprint**, connect your GitHub account, and pick the repository. Render reads `render.yaml`.
+
+3. **Enter your keys.** Render asks for the values marked `sync: false`: `GROQ_API_KEY` (required), `TAVILY_API_KEY`, `AVIATION_STACK_API_KEY`, `OPENWEATHER_API_KEY`, and `DATABASE_URL` (leave empty, or paste a PostgreSQL URL from a free provider such as [Neon](https://neon.tech)). Click **Apply**.
+
+4. **Wait for the build.** The first build takes a few minutes. Follow it under the service's **Logs** tab until you see `Uvicorn running`.
+
+5. **Check that it is live.** Open `https://<service-name>.onrender.com/health`. It should return `"status": "ok"` and `"GROQ_API_KEY": true`. Then open the main URL and generate a draft.
+
+Notes on the free plan:
+
+- The service sleeps after about 15 minutes without traffic. The next visit takes up to a minute to wake it.
+- Without `DATABASE_URL`, a draft waiting for review is lost when the service sleeps or redeploys. The page then asks for a new draft.
+- Every push to `main` redeploys automatically. To change a key later, use the service's **Environment** tab.
 
 ## API reference
 
@@ -367,6 +376,7 @@ Inside a container, `localhost` is the container itself, so `DATABASE_URL` must 
 |---|---|---|
 | `GET` | `/` | Web UI |
 | `POST` | `/api/travel` | Start a plan and return a draft |
+| `GET` | `/api/travel/{thread_id}` | Read a saved thread (used to restore a pending draft) |
 | `POST` | `/api/travel/approve` | Approve or revise the draft |
 | `GET` | `/health` | Health check |
 
@@ -417,8 +427,10 @@ Multi-Agent-system/
 │   ├── script.js                   # UI logic
 │   └── style.css                   # Styling
 ├── demo.excalidraw                 # Design diagrams by project stage
-├── requirements.txt
+├── requirements.txt                # Pinned dependencies
+├── render.yaml                     # Render Blueprint (free web service)
 ├── Dockerfile
+├── .env.example                    # Template for your keys
 └── .env                            # Your keys, not committed
 ```
 
@@ -431,14 +443,9 @@ Multi-Agent-system/
 
 **Workflow**
 - Only one revision is possible per draft.
-- Refreshing the page during review hides the approval buttons, although the draft is still stored.
-- `llm_calls` can be wrong: it counts the hotel agent, which makes no LLM call, and misses the weather agent's call. The two cancel out only when both run.
 
 **Production readiness**
 - There is no authentication or rate limiting. Anyone with a `thread_id` can resume that plan.
-- Agent runs block the server's event loop, so requests are handled one at a time per worker.
-- The app uses one PostgreSQL connection without a pool or reconnection.
-- LLM output is rendered as HTML without sanitising, which is an XSS risk.
 - There are no automated tests.
 
 ## Roadmap
@@ -446,8 +453,8 @@ Multi-Agent-system/
 - [ ] Search flights by route and add a fare provider
 - [ ] Run flight, hotel and weather agents in parallel
 - [ ] Return revised drafts for another review
-- [ ] Move blocking work off the event loop and use a connection pool
+- [x] Move blocking work off the event loop and use a connection pool
 - [ ] Stream agent progress to the UI
-- [ ] Sanitise Markdown with DOMPurify
+- [x] Sanitise Markdown with DOMPurify
 - [ ] Add authentication, rate limiting and tests
-- [ ] Read the model name from an environment variable
+- [x] Read the model name from an environment variable (`GROQ_MODEL`)
