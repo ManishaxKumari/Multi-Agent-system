@@ -927,6 +927,22 @@ kbd {
   border-bottom: none;
 }
 
+.result-box td {
+  vertical-align: top;
+  line-height: 1.6;
+}
+
+/* First column is usually a label (Morning, Hotel, Item): keep it on one line. */
+.result-box td:first-child {
+  font-weight: 600;
+  color: #9a3412;
+  white-space: nowrap;
+}
+
+.result-box tbody tr:nth-child(even) td {
+  background: #fbf9f6;
+}
+
 .result-box th {
   background: #f5f2ee;
   color: #111827;

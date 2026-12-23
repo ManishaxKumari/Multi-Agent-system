@@ -69,10 +69,38 @@ function stopProgress() {
   progress.textContent = "";
 }
 
+// A full plan normally takes under a minute; stop waiting well before the
+// user gives up so they get an explanation instead of an endless spinner.
+const REQUEST_TIMEOUT_MS = 240000;
+
+async function postJson(url, body) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+  try {
+    return await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: controller.signal
+    });
+  } catch (error) {
+    if (error.name === "AbortError") {
+      throw new Error("This is taking much longer than usual, so it was stopped. The server may be busy or waking up. Please try again in a minute.");
+    }
+    throw new Error("Could not reach the server. Check your connection and try again.");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function readJson(response) {
   try {
     return await response.json();
   } catch (error) {
+    if ([502, 503, 504].includes(response.status)) {
+      return { success: false, error: "The server is restarting or waking up. Please wait a minute and try again." };
+    }
     return { success: false, error: `Server error (${response.status}). Please try again.` };
   }
 }
@@ -128,10 +156,76 @@ function hideError() {
   errorBox.textContent = "";
 }
 
+// ---------- Markdown table repair ----------
+// Models sometimes write tables without the | --- | separator row. Markdown
+// then shows the raw pipes as one long paragraph, so add the missing rows.
+const TIME_SLOT = /^(early morning|morning|mid-?day|noon|late afternoon|afternoon|evening|night|breakfast|lunch|dinner|day\s*\d+)\b/i;
+
+function isTableRow(line) {
+  const text = line.trim();
+  return text.length > 2 && text.startsWith("|") && text.endsWith("|");
+}
+
+function isSeparatorRow(line) {
+  return /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?$/.test(line.trim());
+}
+
+function tableCells(line) {
+  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim());
+}
+
+function repairMarkdownTables(markdown) {
+  const lines = (markdown || "").replace(/\r\n/g, "\n").split("\n");
+  const out = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    if (!isTableRow(lines[i])) {
+      out.push(lines[i]);
+      i += 1;
+      continue;
+    }
+
+    let end = i;
+    while (end < lines.length && isTableRow(lines[end])) end += 1;
+    const block = lines.slice(i, end);
+
+    // A table needs a blank line before it and after it.
+    if (out.length && out[out.length - 1].trim() !== "") out.push("");
+
+    if (block.some(isSeparatorRow)) {
+      out.push(...block);
+    } else {
+      const first = tableCells(block[0]);
+      const separator = "|" + " --- |".repeat(first.length);
+      const looksLikeHeader =
+        block.length > 1 &&
+        !TIME_SLOT.test(first[0]) &&
+        first.every((cell) => cell.length <= 24 && !/<br|•|\*\*/i.test(cell));
+
+      if (looksLikeHeader) {
+        out.push(block[0], separator, ...block.slice(1));
+      } else {
+        // No real header: add an empty one, removed again after rendering.
+        out.push("|" + "   |".repeat(first.length), separator, ...block);
+      }
+    }
+
+    if (end < lines.length && lines[end].trim() !== "") out.push("");
+    i = end;
+  }
+
+  return out.join("\n");
+}
+
 function renderMarkdown(element, markdown) {
   // LLM output is untrusted: only render Markdown when it can be sanitised.
   if (typeof marked !== "undefined" && typeof DOMPurify !== "undefined") {
-    element.innerHTML = DOMPurify.sanitize(marked.parse(markdown || ""));
+    element.innerHTML = DOMPurify.sanitize(marked.parse(repairMarkdownTables(markdown)));
+    // Drop header rows that are empty (added by repairMarkdownTables).
+    element.querySelectorAll("thead").forEach((head) => {
+      if (!head.textContent.trim()) head.remove();
+    });
     // Wrap tables so wide ones scroll sideways on small screens.
     element.querySelectorAll("table").forEach((table) => {
       const wrapper = document.createElement("div");
@@ -228,15 +322,9 @@ async function sendMessage() {
   setStep(2);
 
   try {
-    const response = await fetch("/api/travel", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        message: message,
-        thread_id: currentThreadId
-      })
+    const response = await postJson("/api/travel", {
+      message: message,
+      thread_id: currentThreadId
     });
 
     const data = await readJson(response);
@@ -294,16 +382,10 @@ async function submitApproval(approved) {
   setLoading(true, "approval");
 
   try {
-    const response = await fetch("/api/travel/approve", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        thread_id: currentThreadId,
-        approved: approved,
-        feedback: feedback
-      })
+    const response = await postJson("/api/travel/approve", {
+      thread_id: currentThreadId,
+      approved: approved,
+      feedback: feedback
     });
 
     const data = await readJson(response);

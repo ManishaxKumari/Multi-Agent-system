@@ -28,10 +28,10 @@ from langchain_core.messages import (
 from mcp_client import (
     llm_invoke,
     tavily_mcp_search,
-    aviation_mcp_call,
+    aviation_mcp_calls,
+    USE_AVIATIONSTACK,
+    weather_and_forecast_mcp,
     extract_destination,
-    forecast_mcp_search,
-    weather_mcp_search,
 )
 
 
@@ -100,6 +100,18 @@ AGENT_ORDER = [
     "budget_agent",
     "itinerary_agent",
 ]
+
+
+# Shared Markdown rules so the page can render every plan cleanly.
+FORMAT_RULES = """
+Formatting rules (the answer is shown as Markdown on a web page):
+- Write each day as a heading, e.g. "### Day 1 - Tokyo (Shibuya & Shinjuku)",
+  followed by a bullet list such as "- **Morning:** ...", "- **Afternoon:** ...",
+  "- **Evening:** ..." and a final "- **Day cost:** ..." line.
+- Do NOT put the day-by-day plan in a table, and never put lists or <br> inside table cells.
+- Tables are only for short comparisons (flights, hotels, budget). Every table must
+  have a header row, then a separator row like | --- | --- |, then one row per line.
+"""
 
 
 # Reply-size budget (tokens) per agent. Groq's free tier allows about
@@ -306,11 +318,9 @@ You are a travel flight expert.
 User Query:
 {query}
 
-Airport Information:
-{airport_data}
-
-Airline Information:
-{airline_data}
+Live flight search results (may be incomplete; if empty, use general
+knowledge and say the prices are estimates):
+{flight_data}
 
 Generate:
 1. Likely departure airport
@@ -325,21 +335,44 @@ Return concise travel guidance.
 """
 
 
+def _flight_search_data(query: str) -> str:
+    """Live flight information: Tavily web search, or AviationStack if enabled."""
+
+    if USE_AVIATIONSTACK:
+        airports, airlines = asyncio.run(
+            aviation_mcp_calls(["list_airports", "list_airlines"])
+        )
+        return (
+            f"Airports:\n{_clip(airports, 1200)}\n\n"
+            f"Airlines:\n{_clip(airlines, 1200)}"
+        )
+
+    results = asyncio.run(
+        tavily_mcp_search(
+            f"flights airlines airfare duration for: {query}"
+        )
+    )
+    return _clip(results, 2500)
+
+
 def flight_agent(state: TravelState):
     print("\nINSIDE FLIGHT AGENT\n")
     query = state["user_query"]
+    llm_calls = state.get("llm_calls", 0)
 
     try:
-        airports = asyncio.run(aviation_mcp_call("list_airports"))
-        airlines = asyncio.run(aviation_mcp_call("list_airlines"))
+        flight_search = _flight_search_data(query)
+    except Exception as exc:
+        print(
+            f"FLIGHT AGENT TOOL ERROR: {type(exc).__name__}: {exc}",
+            flush=True,
+        )
+        flight_search = ""
 
-        print("\nAIRPORTS:", airports)
-        print("\nAIRLINES:", airlines)
-
+    try:
         prompt = FLIGHT_AGENT_PROMPT.format(
             query=query,
-            airport_data=_clip(airports, 1200),
-            airline_data=_clip(airlines, 1200),
+            flight_data=flight_search or "(no live results)",
         )
 
         response = llm_invoke(
@@ -350,10 +383,9 @@ def flight_agent(state: TravelState):
             max_tokens=MEDIUM_REPLY,
         )
         flight_data = response.content
-        llm_calls = state.get("llm_calls", 0) + 1
+        llm_calls += 1
     except Exception as exc:
         flight_data = f"Flight information unavailable: {exc}"
-        llm_calls = state.get("llm_calls", 0)
 
     return {
         "flight_results": flight_data,
@@ -414,12 +446,8 @@ def weather_agent(state: TravelState):
             city = extract_destination(state["user_query"])
             llm_calls += 1
 
-        weather_data = asyncio.run(
-            weather_mcp_search(city)
-        )
-
-        forecast_data = asyncio.run(
-            forecast_mcp_search(city)
+        weather_data, forecast_data = asyncio.run(
+            weather_and_forecast_mcp(city)
         )
 
         weather_results = f"""
@@ -528,6 +556,8 @@ Budget Results:
 
 Make the itinerary practical, budget-aware, and easy to follow.
 Create a clear draft that is ready for human review.
+
+{FORMAT_RULES}
 """
 
     response = llm_invoke(
@@ -636,6 +666,8 @@ Important:
 - Include weather-based travel advice.
 - Keep the response useful for real travel planning.
 - Incorporate the human feedback when revision was requested.
+
+{FORMAT_RULES}
 """
 
     response = llm_invoke(

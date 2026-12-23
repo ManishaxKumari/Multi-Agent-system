@@ -195,7 +195,7 @@ sequenceDiagram
 | Node | Job | Data source | LLM calls |
 |---|---|---|:---:|
 | `supervisor` | Guardrail, agent selection, constraint extraction | None | 2 |
-| `flight_agent` | Likely airports, airlines, duration, fare estimate, booking advice | AviationStack `list_airports`, `list_airlines` | 1 |
+| `flight_agent` | Likely airports, airlines, duration, fare estimate, booking advice | Tavily web search (AviationStack if `USE_AVIATIONSTACK=true`) | 1 |
 | `hotel_agent` | Web search for hotels | Tavily `tavily_search` | 0 |
 | `weather_agent` | Extracts the destination, then fetches current weather and forecast | `get_current_weather`, `get_forecast` | 1 |
 | `budget_agent` | Cost categories, risks, savings, feasibility | Earlier agents' results | 1 |
@@ -266,7 +266,10 @@ Agents never call each other. Each one reads from and writes to a shared `Travel
 |---|---|
 | Guardrail response is not valid JSON, or the call fails | Request is allowed |
 | Supervisor response is not valid JSON, or the call fails | All five agents run |
-| AviationStack or flight LLM call fails | Flight section reports that data is unavailable |
+| Flight search fails or is slow | The flight agent answers from general knowledge and labels prices as estimates |
+| Any MCP tool takes longer than `MCP_TIMEOUT` (30 s) | That tool is skipped and its agent falls back to general advice |
+| The AI provider hits its usage limit | If both keys are set, the app switches to the other provider and skips the limited one for a while |
+| A request takes over 4 minutes | The page stops waiting and asks the user to try again |
 | Tavily fails | Later agents are told to give general, non-live hotel advice |
 | OpenWeather fails | Later agents are told to give seasonal guidance |
 | Destination extraction, budget, itinerary or final LLM call fails | API returns `500` with an error message |
@@ -317,7 +320,10 @@ OPENWEATHER_API_KEY=your_key
 DATABASE_URL=
 ```
 
-- **Choosing the AI model:** fill in `GROQ_API_KEY`, `GEMINI_API_KEY`, or both. With both, `LLM_PROVIDER=gemini` picks Gemini. `/health` shows which one is in use (`llm_provider`).
+- **Choosing the AI model:** fill in `GROQ_API_KEY`, `GEMINI_API_KEY`, or both. With both, `LLM_PROVIDER` picks the main one (`groq` or `gemini`) and the other is used automatically when the main one hits its limit. `/health` shows the main provider (`llm_provider`).
+- **Free-tier limits differ a lot.** At the time of writing, Groq allowed about 100 requests a day and Gemini's free Flash model only 20. One plan uses about 7 requests, so Groq as the main provider (with Gemini as backup) gives the most plans per day.
+- **AviationStack is off by default.** Its free plan blocks the airport and airline lookups, and its MCP server needs Python 3.13, which made every request slow on Render. The flight agent uses Tavily web search instead. Set `USE_AVIATIONSTACK=true` to turn it back on.
+- `MCP_TIMEOUT` (default 30 seconds) is the longest the app waits for one tool server.
 - `GEMINI_MODEL` defaults to `gemini-flash-latest`, which always points at Google's current Flash model. Check your free-tier limits in [Google AI Studio](https://aistudio.google.com).
 - `GROQ_MODEL` defaults to `openai/gpt-oss-120b` (Groq retired `llama-3.3-70b-versatile`). Set it to change the model.
 - Groq's free tier allows about 8,000 tokens per minute and about 100 requests per day. One plan uses about 7 requests, so that is roughly 14 plans a day. Each agent's reply size is capped to stay under the per-minute limit; `LLM_MAX_TOKENS` (or the older `GROQ_MAX_TOKENS`) sets the default cap. When the limit is hit, the page says to wait a minute and try again.
