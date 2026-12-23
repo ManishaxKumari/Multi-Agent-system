@@ -7,6 +7,7 @@
 ![LangGraph](https://img.shields.io/badge/LangGraph-1.2-1C3C3C)
 ![MCP](https://img.shields.io/badge/MCP-3_servers-6E56CF)
 ![Groq](https://img.shields.io/badge/LLM-Groq-F55036)
+![Gemini](https://img.shields.io/badge/LLM-Gemini-4285F4)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-checkpointer-4169E1?logo=postgresql&logoColor=white)
 
 ## Contents
@@ -64,7 +65,7 @@ flowchart TB
         WEA["Custom Weather MCP<br/>local, stdio via Python"]
     end
 
-    LLM["Groq LLM API"]
+    LLM["Groq or Gemini LLM API"]
     PG[("PostgreSQL<br/>checkpoints")]
     AVAPI["AviationStack API"]
     OWAPI["OpenWeather API"]
@@ -151,7 +152,7 @@ sequenceDiagram
     participant UI as Web UI
     participant API as FastAPI
     participant G as LangGraph
-    participant L as Groq LLM
+    participant L as LLM (Groq or Gemini)
     participant M as MCP servers
     participant DB as PostgreSQL
 
@@ -229,7 +230,7 @@ Agents never call each other. Each one reads from and writes to a shared `Travel
 |---|---|---|---|
 | **LangGraph** | Orchestration | Conditional routing, shared state, checkpoints and `interrupt()` are built in | CrewAI or AutoGen are quicker for free-form collaboration, but this flow needs explicit control. Plain Python would mean building pause and resume by hand |
 | **MCP** | Tool integration | One client interface for remote and local tools; servers can be reused by other MCP apps | Direct REST calls are simpler and faster, but each API needs its own integration code |
-| **Groq** | LLM inference | Low latency matters when up to six calls run in sequence before the draft appears | OpenAI, Anthropic or Gemini offer other model options; a local model avoids API dependence but needs hardware |
+| **Groq** (default) or **Gemini** | LLM inference | Groq is fast, which matters when up to six calls run in sequence; Gemini's free tier allows more requests. Switch with `LLM_PROVIDER` | OpenAI or Anthropic; a local model avoids API dependence but needs hardware |
 | **PostgreSQL** | Checkpoint store | Survives restarts and has an official LangGraph checkpointer | `MemorySaver` loses paused plans on restart; SQLite suits one machine; Redis is fast but durability needs configuring |
 | **FastAPI** | Web API | Pydantic validation and automatic docs at `/docs` | Flask needs add-ons for these; Django is heavier than four routes need; Streamlit gives less UI control |
 | **FastMCP** | Custom weather server | A typed Python function becomes an MCP tool with one decorator | The low-level MCP SDK gives more control with more boilerplate |
@@ -270,7 +271,7 @@ Agents never call each other. Each one reads from and writes to a shared `Travel
 | OpenWeather fails | Later agents are told to give seasonal guidance |
 | Destination extraction, budget, itinerary or final LLM call fails | API returns `500` with an error message |
 | Empty message, or rejection without feedback | API returns `400` |
-| `GROQ_API_KEY` is missing | The server still starts; the status pill shows "Missing API key" and requests return a clear error |
+| No `GROQ_API_KEY` or `GEMINI_API_KEY` | The server still starts; the status pill shows "Missing API key" and requests return a clear error |
 | `DATABASE_URL` is missing or unreachable | Drafts are kept in memory instead (lost on restart), with a warning in the log |
 | Approving a draft that was already finalised or lost on restart | API returns `400` and asks for a new draft |
 
@@ -279,7 +280,7 @@ Agents never call each other. Each one reads from and writes to a shared `Travel
 ### 1. Prerequisites
 
 - Python 3.11 or newer (3.12 recommended)
-- API keys: [Groq](https://console.groq.com/keys) (required), plus optionally [Tavily](https://app.tavily.com), [AviationStack](https://aviationstack.com) and [OpenWeather](https://openweathermap.org/api). Without a tool key, that agent falls back to general advice.
+- API keys: [Groq](https://console.groq.com/keys) **or** [Gemini](https://aistudio.google.com/apikey) (one is required), plus optionally [Tavily](https://app.tavily.com), [AviationStack](https://aviationstack.com) and [OpenWeather](https://openweathermap.org/api). Without a tool key, that agent falls back to general advice.
 - PostgreSQL is optional. Without it, drafts are kept in memory.
 
 `uv` (which provides `uvx` for the AviationStack server) is installed from `requirements.txt`, so you do not need to install it separately.
@@ -307,14 +308,19 @@ notepad .env
 Fill in your keys:
 
 ```env
-GROQ_API_KEY=your_key
+GROQ_API_KEY=your_key        # or leave empty and use Gemini:
+GEMINI_API_KEY=
+LLM_PROVIDER=                # groq or gemini; empty = Groq if its key is set
 TAVILY_API_KEY=your_key
 AVIATION_STACK_API_KEY=your_key
 OPENWEATHER_API_KEY=your_key
 DATABASE_URL=
 ```
 
+- **Choosing the AI model:** fill in `GROQ_API_KEY`, `GEMINI_API_KEY`, or both. With both, `LLM_PROVIDER=gemini` picks Gemini. `/health` shows which one is in use (`llm_provider`).
+- `GEMINI_MODEL` defaults to `gemini-flash-latest`, which always points at Google's current Flash model. Check your free-tier limits in [Google AI Studio](https://aistudio.google.com).
 - `GROQ_MODEL` defaults to `openai/gpt-oss-120b` (Groq retired `llama-3.3-70b-versatile`). Set it to change the model.
+- Groq's free tier allows about 8,000 tokens per minute and about 100 requests per day. One plan uses about 7 requests, so that is roughly 14 plans a day. Each agent's reply size is capped to stay under the per-minute limit; `LLM_MAX_TOKENS` (or the older `GROQ_MAX_TOKENS`) sets the default cap. When the limit is hit, the page says to wait a minute and try again.
 - `DATABASE_URL` is optional. `sslmode=require` is added automatically; for a local database without SSL, end the URL with `?sslmode=disable`.
 - `.env` is in `.gitignore`. Never commit it.
 
@@ -358,11 +364,11 @@ The repository includes a `render.yaml` Blueprint that creates one free Python w
 
 2. **Create the service.** In the Render dashboard choose **New → Blueprint**, connect your GitHub account, and pick the repository. Render reads `render.yaml`.
 
-3. **Enter your keys.** Render asks for the values marked `sync: false`: `GROQ_API_KEY` (required), `TAVILY_API_KEY`, `AVIATION_STACK_API_KEY`, `OPENWEATHER_API_KEY`, and `DATABASE_URL` (leave empty, or paste a PostgreSQL URL from a free provider such as [Neon](https://neon.tech)). Click **Apply**.
+3. **Enter your keys.** Render asks for the values marked `sync: false`: `GROQ_API_KEY` or `GEMINI_API_KEY` (at least one), `LLM_PROVIDER` (optional: `groq` or `gemini`), `TAVILY_API_KEY`, `AVIATION_STACK_API_KEY`, `OPENWEATHER_API_KEY`, and `DATABASE_URL` (leave empty, or paste a PostgreSQL URL from a free provider such as [Neon](https://neon.tech)). Click **Apply**.
 
 4. **Wait for the build.** The first build takes a few minutes. Follow it under the service's **Logs** tab until you see `Uvicorn running`.
 
-5. **Check that it is live.** Open `https://<service-name>.onrender.com/health`. It should return `"status": "ok"` and `"GROQ_API_KEY": true`. Then open the main URL and generate a draft.
+5. **Check that it is live.** Open `https://<service-name>.onrender.com/health`. It should return `"status": "ok"`, the `llm_provider` you chose, and `true` for that provider's key. Then open the main URL and generate a draft.
 
 Notes on the free plan:
 
@@ -458,3 +464,4 @@ Multi-Agent-system/
 - [x] Sanitise Markdown with DOMPurify
 - [ ] Add authentication, rate limiting and tests
 - [x] Read the model name from an environment variable (`GROQ_MODEL`)
+- [x] Support Gemini as a second model provider (`LLM_PROVIDER`)

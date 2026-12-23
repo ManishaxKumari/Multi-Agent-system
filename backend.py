@@ -26,7 +26,7 @@ from langchain_core.messages import (
     SystemMessage,
 )
 from mcp_client import (
-    get_llm,
+    llm_invoke,
     tavily_mcp_search,
     aviation_mcp_call,
     extract_destination,
@@ -48,8 +48,9 @@ def get_database_url() -> str | None:
     return database_url
 
 
-# The Groq client is created on first use (see mcp_client.get_llm), so the
-# web server can start and show a clear error if GROQ_API_KEY is missing.
+# The model client (Groq or Gemini) is created on first use (see
+# mcp_client.get_llm), so the web server can start and show a clear error
+# if the API key is missing.
 
 # =========================
 # State - original fields kept, new control fields added
@@ -101,12 +102,21 @@ AGENT_ORDER = [
 ]
 
 
+# Reply-size budget (tokens) per agent. Groq's free tier allows about
+# 8,000 tokens per minute, so short answers stay short and only the
+# itinerary and final plan get room for a long reply.
+SHORT_REPLY = 600
+MEDIUM_REPLY = 1000
+LONG_REPLY = 3500
+
+
 def _llm_text(system_prompt: str, user_prompt: str) -> str:
-    response = get_llm().invoke(
+    response = llm_invoke(
         [
             SystemMessage(content=system_prompt),
             HumanMessage(content=user_prompt),
-        ]
+        ],
+        max_tokens=SHORT_REPLY,
     )
     return str(response.content)
 
@@ -120,6 +130,14 @@ def _json_from_llm(text: str) -> dict[str, Any]:
         raise ValueError("The model did not return a JSON object.")
 
     return json.loads(text[start : end + 1])
+
+
+def _clip(value: Any, limit: int) -> str:
+    """Shorten tool/agent output so prompts stay within Groq's token limits."""
+    text = str(value or "").strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + "\n[...shortened]"
 
 
 def _empty_constraints() -> dict[str, Any]:
@@ -320,15 +338,16 @@ def flight_agent(state: TravelState):
 
         prompt = FLIGHT_AGENT_PROMPT.format(
             query=query,
-            airport_data=str(airports)[:3000],
-            airline_data=str(airlines)[:3000],
+            airport_data=_clip(airports, 1200),
+            airline_data=_clip(airlines, 1200),
         )
 
-        response = get_llm().invoke(
+        response = llm_invoke(
             [
                 SystemMessage(content="You are an expert travel flight planner."),
                 HumanMessage(content=prompt),
-            ]
+            ],
+            max_tokens=MEDIUM_REPLY,
         )
         flight_data = response.content
         llm_calls = state.get("llm_calls", 0) + 1
@@ -353,8 +372,9 @@ def hotel_agent(state: TravelState):
     )
 
     try:
-        hotel_results = asyncio.run(
-            tavily_mcp_search(query)
+        hotel_results = _clip(
+            asyncio.run(tavily_mcp_search(query)),
+            3000,
         )
 
     except Exception as exc:
@@ -449,13 +469,13 @@ Trip Constraints:
 {state.get('trip_constraints', {})}
 
 Flight Results:
-{state.get('flight_results', '')}
+{_clip(state.get('flight_results'), 1500)}
 
 Hotel Results:
-{state.get('hotel_results', '')}
+{_clip(state.get('hotel_results'), 2000)}
 
 Weather Results:
-{state.get('weather_results', '')}
+{_clip(state.get('weather_results'), 1000)}
 
 Return:
 1. Estimated cost categories
@@ -466,11 +486,12 @@ Return:
 If exact live prices are unavailable, clearly label estimates as approximate.
 """
 
-    response = get_llm().invoke(
+    response = llm_invoke(
         [
             SystemMessage(content="You are a practical travel budget analyst."),
             HumanMessage(content=prompt),
-        ]
+        ],
+        max_tokens=MEDIUM_REPLY,
     )
 
     return {
@@ -494,26 +515,27 @@ Trip Constraints:
 {state.get('trip_constraints', {})}
 
 Flight Results:
-{state.get('flight_results', '')}
+{_clip(state.get('flight_results'), 1200)}
 
 Hotel Results:
-{state.get('hotel_results', '')}
+{_clip(state.get('hotel_results'), 1500)}
 
 Weather Results:
-{state.get('weather_results', '')}
+{_clip(state.get('weather_results'), 800)}
 
 Budget Results:
-{state.get('budget_results', '')}
+{_clip(state.get('budget_results'), 1200)}
 
 Make the itinerary practical, budget-aware, and easy to follow.
 Create a clear draft that is ready for human review.
 """
 
-    response = get_llm().invoke(
+    response = llm_invoke(
         [
             SystemMessage(content="You are an expert travel planner."),
             HumanMessage(content=prompt),
-        ]
+        ],
+        max_tokens=LONG_REPLY,
     )
 
     approval_request = (
@@ -585,19 +607,19 @@ Supervisor Constraints:
 {state.get('trip_constraints', {})}
 
 Flights:
-{state.get('flight_results', '')}
+{_clip(state.get('flight_results'), 1000)}
 
 Hotels:
-{state.get('hotel_results', '')}
+{_clip(state.get('hotel_results'), 1200)}
 
 Weather:
-{state.get('weather_results', '')}
+{_clip(state.get('weather_results'), 600)}
 
 Budget Analysis:
-{state.get('budget_results', '')}
+{_clip(state.get('budget_results'), 1000)}
 
 Draft Itinerary:
-{state.get('itinerary', '')}
+{_clip(state.get('itinerary'), 5000)}
 
 Format the final answer beautifully using these sections:
 1. Trip Summary
@@ -616,13 +638,14 @@ Important:
 - Incorporate the human feedback when revision was requested.
 """
 
-    response = get_llm().invoke(
+    response = llm_invoke(
         [
             SystemMessage(
                 content="You are a professional AI travel booking assistant."
             ),
             HumanMessage(content=final_prompt),
-        ]
+        ],
+        max_tokens=LONG_REPLY,
     )
 
     return {

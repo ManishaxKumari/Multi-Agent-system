@@ -15,7 +15,15 @@ services:
         value: 3.12.4
       - key: GROQ_MODEL
         value: openai/gpt-oss-120b
+      - key: GEMINI_MODEL
+        value: gemini-flash-latest
+      # AI model: paste a key for Groq, Gemini, or both. Leave the other empty.
       - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      # Optional: groq or gemini. Empty means Groq if its key is set, else Gemini.
+      - key: LLM_PROVIDER
         sync: false
       - key: TAVILY_API_KEY
         sync: false

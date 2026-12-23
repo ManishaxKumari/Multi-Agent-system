@@ -23,7 +23,26 @@ let progressTimer = null;
 function setPrompt(text) {
   const input = document.getElementById("userInput");
   input.value = text;
-  input.focus();
+  document.getElementById("planner").scrollIntoView({ behavior: "smooth", block: "start" });
+  input.focus({ preventScroll: true });
+}
+
+// Progress strip under the hero: 1 describe, 2 research, 3 review, 4 final.
+function setStep(step) {
+  document.querySelectorAll("#stepsList .step").forEach((item) => {
+    const n = Number(item.dataset.step);
+    item.classList.toggle("active", n === step);
+    item.classList.toggle("done", n < step);
+    if (n === step) {
+      item.setAttribute("aria-current", "step");
+    } else {
+      item.removeAttribute("aria-current");
+    }
+  });
+  const bar = document.getElementById("stepsBar");
+  if (bar) {
+    bar.style.width = `${step * 25}%`;
+  }
 }
 
 function startProgress(mode) {
@@ -206,6 +225,7 @@ async function sendMessage() {
   }
 
   setLoading(true, "draft");
+  setStep(2);
 
   try {
     const response = await fetch("/api/travel", {
@@ -232,18 +252,22 @@ async function sendMessage() {
     showWorkflow(data);
 
     if (data.requires_approval) {
+      setStep(3);
       showResult(data.itinerary || data.answer, data.thread_id, true);
       showApproval(data);
     } else if (data.guardrail_allowed === false) {
+      setStep(1);
       hideApproval();
       // The Execution Plan card already shows the "Guardrail blocked" badge and reason.
       document.getElementById("resultSection").classList.add("hidden");
       document.getElementById("workflowSection").scrollIntoView({ behavior: "smooth", block: "start" });
     } else {
+      setStep(4);
       hideApproval();
       showResult(data.answer, data.thread_id, false);
     }
   } catch (error) {
+    setStep(1);
     showError(error.message);
   } finally {
     setLoading(false, "draft");
@@ -290,12 +314,14 @@ async function submitApproval(approved) {
 
     showWorkflow(data);
     hideApproval();
+    setStep(4);
     showResult(data.answer, data.thread_id, false);
   } catch (error) {
     showError(error.message);
     // The draft can no longer be resumed (already finalised or lost on restart).
     if (/no longer waiting/i.test(error.message)) {
       hideApproval();
+      setStep(1);
     }
   } finally {
     setLoading(false, "approval");
@@ -450,10 +476,112 @@ async function restorePendingDraft() {
     showWorkflow(data);
     showResult(data.itinerary || data.answer, data.thread_id, true, false);
     showApproval(data);
+    setStep(3);
   } catch (error) {
     // Restoring is optional; ignore network errors here.
   }
 }
 
+// ---------- Hero destination slider ----------
+const HERO_SLIDES = [
+  {
+    place: "Tokyo",
+    text: "Neon streets, quiet temples and the best food on earth. Let five AI agents plan flights, hotels, weather and budget for you.",
+    prompt: "Plan a complete 7 days Japan trip from Bangladesh including flights, hotels and sightseeing under 2 lakhs."
+  },
+  {
+    place: "Bali",
+    text: "Rice terraces, cliff temples and island sunsets. Get a day-by-day plan that fits your budget.",
+    prompt: "Plan a 6 days Bali, Indonesia trip from Dhaka with flights, beach hotels, temples and a budget estimate."
+  },
+  {
+    place: "Dubai",
+    text: "Skyline views, desert safaris and old souks. Compare flights and stays in one plan.",
+    prompt: "Plan a 5 days Dubai trip from Dhaka with flights, hotels and sightseeing."
+  },
+  {
+    place: "Bangkok",
+    text: "Street food, golden temples and easy island hops. A budget-friendly plan in under a minute.",
+    prompt: "Plan a 7 days Thailand trip from Bangladesh with budget hotels and sightseeing."
+  }
+];
+
+let heroIndex = 0;
+let heroTimer = null;
+const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+function showSlide(index) {
+  const slides = document.querySelectorAll(".hero-slide");
+  const dots = document.querySelectorAll(".hero-index button");
+  const place = document.getElementById("heroPlace");
+  if (!slides.length || !place) {
+    return;
+  }
+
+  heroIndex = (index + HERO_SLIDES.length) % HERO_SLIDES.length;
+  slides.forEach((slide, i) => slide.classList.toggle("is-active", i === heroIndex));
+  dots.forEach((dot, i) => {
+    dot.classList.toggle("is-active", i === heroIndex);
+    if (i === heroIndex) {
+      dot.setAttribute("aria-current", "true");
+    } else {
+      dot.removeAttribute("aria-current");
+    }
+  });
+
+  place.classList.add("swap");
+  setTimeout(() => {
+    place.textContent = HERO_SLIDES[heroIndex].place;
+    document.getElementById("heroText").textContent = HERO_SLIDES[heroIndex].text;
+    place.classList.remove("swap");
+  }, reduceMotion ? 0 : 250);
+}
+
+function startHeroTimer() {
+  if (reduceMotion) {
+    return;
+  }
+  clearInterval(heroTimer);
+  heroTimer = setInterval(() => showSlide(heroIndex + 1), 7000);
+}
+
+function initHero() {
+  const hero = document.querySelector(".hero");
+  if (!hero) {
+    return;
+  }
+
+  document.querySelectorAll(".hero-index button").forEach((dot) => {
+    dot.addEventListener("click", () => {
+      showSlide(Number(dot.dataset.slide));
+      startHeroTimer();
+    });
+  });
+
+  document.getElementById("heroPlanBtn").addEventListener("click", () => {
+    setPrompt(HERO_SLIDES[heroIndex].prompt);
+  });
+
+  // Pause while the user is reading or using the hero.
+  hero.addEventListener("mouseenter", () => clearInterval(heroTimer));
+  hero.addEventListener("mouseleave", startHeroTimer);
+  hero.addEventListener("focusin", () => clearInterval(heroTimer));
+  hero.addEventListener("focusout", startHeroTimer);
+
+  startHeroTimer();
+}
+
+function initNav() {
+  const nav = document.querySelector(".site-nav");
+  if (!nav) {
+    return;
+  }
+  const update = () => nav.classList.toggle("scrolled", window.scrollY > 40);
+  window.addEventListener("scroll", update, { passive: true });
+  update();
+}
+
+initHero();
+initNav();
 checkHealth();
 restorePendingDraft();

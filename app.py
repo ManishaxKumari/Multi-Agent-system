@@ -9,6 +9,8 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
+from mcp_client import get_llm_provider
+
 from backend import (
     CHECKPOINTER_KIND,
     get_travel_state,
@@ -38,6 +40,41 @@ app.mount(
 )
 
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
+
+
+def _friendly_error(exc: Exception) -> str:
+    """Turn provider errors into a message that is safe and useful to show."""
+    text = str(exc)
+    lowered = text.lower()
+
+    if (
+        "rate_limit" in lowered
+        or "rate limit" in lowered
+        or "error code: 429" in lowered
+        or "resource_exhausted" in lowered
+        or "quota" in lowered
+    ):
+        return (
+            "The AI service is at its free-tier limit right now. "
+            "Please wait a minute and try again."
+        )
+    if "error code: 413" in lowered or "request too large" in lowered:
+        return "This request is too large for the AI model. Try a shorter request."
+    if (
+        "error code: 401" in lowered
+        or "invalid api key" in lowered
+        or "api key not valid" in lowered
+        or "api_key_invalid" in lowered
+    ):
+        return (
+            "The AI service rejected the API key. "
+            "Check GROQ_API_KEY or GEMINI_API_KEY on the server."
+        )
+    if "is missing" in lowered and "_api_key" in lowered:
+        return text
+    if isinstance(exc, ValueError):
+        return text
+    return "Something went wrong while planning your trip. Please try again."
 
 
 class TravelRequest(BaseModel):
@@ -94,7 +131,7 @@ def travel_planner(request_data: TravelRequest):
             status_code=500,
             content={
                 "success": False,
-                "error": str(exc),
+                "error": _friendly_error(exc),
             },
         )
 
@@ -108,7 +145,7 @@ def travel_state(thread_id: str):
         traceback.print_exc()
         return JSONResponse(
             status_code=500,
-            content={"success": False, "error": str(exc)},
+            content={"success": False, "error": _friendly_error(exc)},
         )
 
     if result is None:
@@ -160,7 +197,7 @@ def approve_travel_plan(request_data: ApprovalRequest):
             status_code=500,
             content={
                 "success": False,
-                "error": str(exc),
+                "error": _friendly_error(exc),
             },
         )
 
@@ -171,10 +208,12 @@ async def health_check():
         "status": "ok",
         "message": "TripMate AI API is running",
         "checkpointer": CHECKPOINTER_KIND,
+        "llm_provider": get_llm_provider(),
         "configured": {
             name: bool(os.getenv(name))
             for name in (
                 "GROQ_API_KEY",
+                "GEMINI_API_KEY",
                 "TAVILY_API_KEY",
                 "AVIATION_STACK_API_KEY",
                 "OPENWEATHER_API_KEY",

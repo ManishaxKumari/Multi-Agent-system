@@ -6,7 +6,8 @@ from typing import Any
 
 import certifi
 from dotenv import load_dotenv
-from langchain_groq import ChatGroq
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage
 from langchain_mcp_adapters.client import MultiServerMCPClient
 
 
@@ -30,12 +31,31 @@ AVIATION_STACK_API_KEY = (
 
 OPENWEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
 
 WEATHER_SERVER_PATH = BASE_DIR / "custom_weather_mcp_server.py"
 
 # llama-3.3-70b-versatile was retired by Groq, so default to a supported model
 # and let it be changed without editing code.
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+# "gemini-flash-latest" always points at Google's current Flash model.
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-latest")
+
+
+def get_llm_provider() -> str:
+    """
+    Which AI service to use: LLM_PROVIDER=groq or gemini.
+    When it is not set, use Groq if its key exists, else Gemini if its key exists.
+    """
+
+    chosen = (os.getenv("LLM_PROVIDER") or "").strip().lower()
+    if chosen in ("groq", "gemini"):
+        return chosen
+    if chosen == "google":
+        return "gemini"
+    if not GROQ_API_KEY and GEMINI_API_KEY:
+        return "gemini"
+    return "groq"
 
 
 def _find_uvx() -> str | None:
@@ -88,21 +108,71 @@ def _subprocess_env(**updates: str | None) -> dict[str, str]:
 # LLM
 # =========================================================
 
-_llm: ChatGroq | None = None
+DEFAULT_MAX_TOKENS = int(
+    os.getenv("LLM_MAX_TOKENS") or os.getenv("GROQ_MAX_TOKENS") or "1000"
+)
+
+# One client per reply-size limit, created on first use so the server
+# can start without keys.
+_llms: dict[int, BaseChatModel] = {}
 
 
-def get_llm() -> ChatGroq:
-    """Create the Groq client on first use so the server can start without keys."""
+def _make_groq(max_tokens: int) -> BaseChatModel:
+    from langchain_groq import ChatGroq
 
-    global _llm
+    options: dict[str, Any] = {}
+    if "gpt-oss" in GROQ_MODEL:
+        # Low reasoning keeps token use inside Groq's free-tier limits.
+        options["reasoning_effort"] = "low"
+        options["reasoning_format"] = "hidden"
 
-    if _llm is None:
-        _llm = ChatGroq(
-            model=GROQ_MODEL,
-            api_key=_require_env("GROQ_API_KEY", GROQ_API_KEY),
-        )
+    return ChatGroq(
+        model=GROQ_MODEL,
+        api_key=_require_env("GROQ_API_KEY", GROQ_API_KEY),
+        # Groq's free tier allows about 8,000 tokens per minute. Capping the
+        # reply size and retrying on 429 lets a full plan fit in that budget.
+        max_tokens=max_tokens,
+        max_retries=6,
+        request_timeout=90,
+        **options,
+    )
 
-    return _llm
+
+def _make_gemini(max_tokens: int) -> BaseChatModel:
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    return ChatGoogleGenerativeAI(
+        model=GEMINI_MODEL,
+        api_key=_require_env("GEMINI_API_KEY", GEMINI_API_KEY),
+        # Gemini models may "think" before answering, and that thinking
+        # counts against the reply limit, so give them extra room.
+        max_output_tokens=max_tokens * 3,
+        max_retries=6,
+        timeout=90,
+    )
+
+
+def get_llm(max_tokens: int | None = None) -> BaseChatModel:
+    """Return the chat model for the configured provider."""
+
+    size = max_tokens or DEFAULT_MAX_TOKENS
+    if size not in _llms:
+        maker = _make_gemini if get_llm_provider() == "gemini" else _make_groq
+        _llms[size] = maker(size)
+    return _llms[size]
+
+
+def llm_invoke(messages: Any, max_tokens: int | None = None) -> AIMessage:
+    """
+    Call the model and always return plain-text content.
+    (Gemini can return its answer as a list of parts.)
+    """
+
+    response = get_llm(max_tokens).invoke(messages)
+    text = getattr(response, "text", None)
+    if text is None:
+        text = response.content
+    return AIMessage(content=str(text or ""))
 
 
 # =========================================================
@@ -341,7 +411,7 @@ Return only the destination name.
 Do not add any explanation.
 """
 
-    response = get_llm().invoke(prompt)
+    response = llm_invoke(prompt, max_tokens=200)
 
     destination = str(
         response.content

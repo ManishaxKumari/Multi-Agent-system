@@ -1,6 +1,10 @@
 import os
+import warnings
 from pathlib import Path
 from typing import Any
+
+# The MCP SDK triggers a harmless pydantic-settings warning on every start.
+warnings.filterwarnings("ignore", message=r".*incomplete definition.*")
 
 import requests
 from dotenv import load_dotenv
