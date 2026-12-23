@@ -20,6 +20,7 @@
 - [Agents](#agents)
 - [Shared state and persistence](#shared-state-and-persistence)
 - [Tech stack and why](#tech-stack-and-why)
+- [LLM provider and model](#llm-provider-and-model)
 - [Design decisions](#design-decisions)
 - [Failure handling](#failure-handling)
 - [Getting started](#getting-started)
@@ -230,7 +231,7 @@ Agents never call each other. Each one reads from and writes to a shared `Travel
 |---|---|---|---|
 | **LangGraph** | Orchestration | Conditional routing, shared state, checkpoints and `interrupt()` are built in | CrewAI or AutoGen are quicker for free-form collaboration, but this flow needs explicit control. Plain Python would mean building pause and resume by hand |
 | **MCP** | Tool integration | One client interface for remote and local tools; servers can be reused by other MCP apps | Direct REST calls are simpler and faster, but each API needs its own integration code |
-| **Groq** (default) or **Gemini** | LLM inference | Groq is fast, which matters when up to six calls run in sequence; Gemini's free tier allows more requests. Switch with `LLM_PROVIDER` | OpenAI or Anthropic; a local model avoids API dependence but needs hardware |
+| **Groq** (`openai/gpt-oss-120b`), with **Gemini** as backup | LLM inference | Fast, free tier, open-weight model; Gemini takes over when Groq hits its limit. See [LLM provider and model](#llm-provider-and-model) | OpenAI or Anthropic are paid per use; a local model needs a large GPU |
 | **PostgreSQL** | Checkpoint store | Survives restarts and has an official LangGraph checkpointer | `MemorySaver` loses paused plans on restart; SQLite suits one machine; Redis is fast but durability needs configuring |
 | **FastAPI** | Web API | Pydantic validation and automatic docs at `/docs` | Flask needs add-ons for these; Django is heavier than four routes need; Streamlit gives less UI control |
 | **FastMCP** | Custom weather server | A typed Python function becomes an MCP tool with one decorator | The low-level MCP SDK gives more control with more boilerplate |
@@ -239,6 +240,71 @@ Agents never call each other. Each one reads from and writes to a shared `Travel
 | **OpenWeather** | Weather | Simple lookup by city name | Open-Meteo needs no key, but needs a geocoding step |
 | **Vanilla JS** | Frontend | One page with little state, so no build step | React helps once there are multiple pages or complex state |
 | **Docker** | Packaging | The same runtime locally and in deployment | A plain virtual environment is easier for development |
+
+## LLM provider and model
+
+### What the project uses
+
+| Role | Provider | Model | Setting |
+|---|---|---|---|
+| **Main** | [Groq](https://groq.com) | `openai/gpt-oss-120b`, with reasoning effort set to `low` | `GROQ_API_KEY`, `GROQ_MODEL` |
+| **Backup** | [Google Gemini](https://ai.google.dev) | `gemini-flash-latest` (Google's current Flash model; when this was written it pointed to `gemini-3.8-flash`) | `GEMINI_API_KEY`, `GEMINI_MODEL` |
+
+`LLM_PROVIDER` picks the main provider (`groq` or `gemini`). If the main provider hits its usage limit and the other one has a key, the app switches automatically and skips the limited provider for a while (a minute after a per-minute limit, an hour after a daily one). All model calls go through one function, `llm_invoke()` in `mcp_client.py`, so the agents do not know which provider answered.
+
+Every agent uses the same model. One plan makes about 7 calls: guardrail, supervisor, flight, weather (only when the destination must be extracted), budget, itinerary, and the final plan.
+
+### Why Groq with `gpt-oss-120b`
+
+1. **It is free to run.** Groq's free tier allowed about 100 requests a day when this was written, which is about 14 full plans. That is enough for a portfolio project and for testing, with no credit card.
+2. **It is fast.** Up to six calls run one after another before the draft appears, so speed per call adds up. Groq runs models on its own inference hardware and is known for very fast responses. In testing, a full draft took about 25–35 seconds and the final plan about 45 seconds, including the tool calls.
+3. **The model is open-weight.** `gpt-oss-120b` is OpenAI's open-weight model (Apache 2.0 licence). The project is not tied to one company: the same model is offered by other hosts and can run on your own hardware.
+4. **It follows structured instructions well.** The guardrail and supervisor must return valid JSON, and the itinerary must follow Markdown rules. A large model is more reliable at this than small ones. `reasoning_effort="low"` keeps its hidden reasoning short, which saves tokens and time.
+5. **It plugs straight into LangChain** through `langchain-groq`.
+
+**Trade-offs:**
+- The free tier allows only about 8,000 tokens per minute. To fit, the app shortens tool results before sending them, and caps each agent's reply size (`SHORT_REPLY`, `MEDIUM_REPLY`, `LONG_REPLY` in `backend.py`).
+- Groq retires models. This project first used `llama-3.3-70b-versatile`, which was removed. That is why the model name is an environment variable.
+
+### Why Gemini is the backup and not the main model
+
+- **Independent limits.** A different company means separate quotas and outages, so a backup there actually helps when Groq is at its limit.
+- **The free tier is too small to be the main model.** When this was written, the free Flash model allowed only **20 requests a day** for this project, which is about 3 plans. That makes it a good backup but a poor default.
+- **Good quality, large per-minute allowance and long context**, so long prompts are not a problem.
+- `gemini-flash-latest` always points at Google's current Flash model, so it does not break when Google retires an older version. The trade-off is that the model can change without notice; set `GEMINI_MODEL` to a fixed name to avoid that.
+
+### Alternatives considered
+
+| Option | Strengths | Why it is not the default here |
+|---|---|---|
+| **Smaller Groq models** (`openai/gpt-oss-20b`, `qwen/qwen3.8-27b`) | Faster and lighter | Same free limits on this account, and smaller models are less reliable with the long, structured final prompt. Worth trying if speed matters more than detail: change `GROQ_MODEL` |
+| **Llama 3.3 70B on Groq** | Was the original model | Retired by Groq |
+| **OpenAI GPT models** (OpenAI API) | Strong quality and tool use, mature SDK | Paid per use with no free API tier, so a public demo would cost money |
+| **Anthropic Claude** (Sonnet, Haiku) | Very strong at long, structured writing and following instructions | Paid per use with no free API tier |
+| **Gemini Pro models** | Higher quality than Flash | Much lower free limits than Flash |
+| **OpenRouter, Together AI, Fireworks** | One API for many open models, including `gpt-oss-120b` | Mostly paid or small free quotas; useful if Groq's limits become too tight |
+| **Mistral API** | European provider with open-weight models | Would need another integration package; not tested in this project |
+| **Local model with Ollama** | No API cost, data stays on your machine | A 120B model needs a large GPU, small local models are slow on a CPU, and Render's free plan (512 MB memory) cannot run one |
+
+In short: Groq gives the best mix of **free, fast and good enough** for a multi-step agent, and Gemini covers it when its daily limit runs out. For a paid production service, OpenAI or Anthropic models would be the natural next step for higher quality and higher limits.
+
+### Switching models or providers
+
+```env
+# Groq as main, Gemini as backup (recommended)
+LLM_PROVIDER=groq
+GROQ_API_KEY=...
+GEMINI_API_KEY=...
+
+# A different Groq model
+GROQ_MODEL=openai/gpt-oss-20b
+
+# Gemini only, pinned to one model
+LLM_PROVIDER=gemini
+GEMINI_MODEL=gemini-3.8-flash
+```
+
+To add another provider, write a `_make_<provider>()` function in `mcp_client.py` that returns a LangChain chat model, and add it to `get_llm()` and `get_llm_provider()`.
 
 ## Design decisions
 

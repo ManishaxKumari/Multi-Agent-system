@@ -1157,6 +1157,23 @@ kbd {
 }
 
 @media (max-width: 720px) {
+  /* Tables: tighter cells and wrapping long words so nothing is cut off. */
+  .result-box th,
+  .result-box td {
+    padding: 8px 10px;
+    font-size: 0.92rem;
+  }
+
+  .result-box td {
+    overflow-wrap: anywhere;
+  }
+
+  .result-box td:first-child {
+    white-space: normal;
+    overflow-wrap: normal;
+    width: 1%;
+  }
+
   .nav-links li:not(:last-child) {
     display: none;
   }
